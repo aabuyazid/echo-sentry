@@ -42,6 +42,7 @@ class DetectorResult:
     prev_state: DetectorStateName
     common_mode_applied: bool
     degradation_trend: bool  # CUSUM tripped h — routes to digest, never pages directly
+    eligible: bool = True  # False when machine-off suppression kicks in (rms below floor)
     reporting_nodes: int = 0
     transitions: list[str] = field(default_factory=list)  # e.g. ["WATCH->ALARM"]
 
@@ -81,10 +82,17 @@ class Detector:
 
     # ---- Stages 2-6: per-score processing ----------------------------------
 
-    def process_score(self, *, node: str, err_mean: float, ts: int) -> DetectorResult:
+    def process_score(
+        self, *, node: str, err_mean: float, rms_dbfs: float, ts: int
+    ) -> DetectorResult:
         cfg = self.config
         state = self._load_state(node)
         prev_state_name: DetectorStateName = state.state  # type: ignore[assignment]
+
+        # Machine-off suppression: a stopped machine isn't an anomalous one. This flag
+        # rides alongside the pipeline below regardless of bootstrapping/state — it's
+        # what machine.py uses to exclude this score from the shared-machine quorum.
+        eligible = cfg.machine_off_rms_dbfs is None or rms_dbfs >= cfg.machine_off_rms_dbfs
 
         # Stage 1 (lookup): if no baseline yet, this node is bootstrapping.
         if state.baseline_median is None or not state.baseline_mad:
@@ -93,7 +101,7 @@ class Detector:
                 node=node, ts=ts, bootstrapping=True, z=0.0, z_corrected=0.0,
                 ewma=state.ewma, cusum=state.cusum, state=prev_state_name,
                 prev_state=prev_state_name, common_mode_applied=False,
-                degradation_trend=False,
+                degradation_trend=False, eligible=eligible,
             )
 
         z_raw = MAD_TO_SIGMA * (err_mean - state.baseline_median) / state.baseline_mad
@@ -108,7 +116,9 @@ class Detector:
         )
         peers.pop(node, None)
         all_z = {**peers, node: z_med}
-        common_mode_applied = len(all_z) >= cfg.min_nodes_for_common_mode
+        common_mode_applied = (
+            cfg.common_mode_rejection and len(all_z) >= cfg.min_nodes_for_common_mode
+        )
         if common_mode_applied:
             cross_median = statistics.median(all_z.values())
             z_corrected = z_med - cross_median
@@ -146,7 +156,7 @@ class Detector:
             node=node, ts=ts, bootstrapping=False, z=z_med, z_corrected=z_corrected,
             ewma=ewma, cusum=cusum, state=new_state, prev_state=prev_state_name,
             common_mode_applied=common_mode_applied, degradation_trend=degradation_trend,
-            reporting_nodes=len(all_z), transitions=transitions,
+            eligible=eligible, reporting_nodes=len(all_z), transitions=transitions,
         )
 
     def _transition(

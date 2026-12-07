@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS score (
     node TEXT NOT NULL,
     ts INTEGER NOT NULL,
     seq INTEGER NOT NULL,
+    boot_id TEXT,
+    receipt_ts INTEGER,
     err_mean REAL NOT NULL,
     err_p95 REAL NOT NULL,
     err_max REAL NOT NULL,
@@ -34,13 +36,14 @@ CREATE TABLE IF NOT EXISTS score (
     z_ewma REAL,
     cusum REAL,
     state TEXT,
+    eligible INTEGER,
     model TEXT,
     cfg TEXT,
     fw TEXT,
     quarantined INTEGER NOT NULL DEFAULT 0,
     quarantine_reason TEXT,
     raw TEXT,
-    UNIQUE(node, seq)
+    UNIQUE(node, boot_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_score_node_ts ON score(node, ts);
 
@@ -96,6 +99,18 @@ CREATE TABLE IF NOT EXISTS evidence (
     label TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_label ON evidence(label);
+
+CREATE TABLE IF NOT EXISTS machine_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL DEFAULT 'INSUFFICIENT_DATA',
+    state_entered INTEGER,
+    last_known_state TEXT,
+    last_known_ts INTEGER,
+    alarm_enter_since INTEGER,
+    alarm_exit_since INTEGER,
+    watch_exit_since INTEGER,
+    last_eval_ts INTEGER
+);
 """
 
 
@@ -113,6 +128,18 @@ class DetectorState:
     median_buf: list[float]
     hysteresis_buf: list[int]
     last_score_ts: int | None
+
+
+@dataclass
+class MachineState:
+    state: str  # "NORMAL" | "WATCH" | "ALARM" | "INSUFFICIENT_DATA"
+    state_entered: int | None
+    last_known_state: str | None  # last NORMAL/WATCH/ALARM, never INSUFFICIENT_DATA
+    last_known_ts: int | None
+    alarm_enter_since: int | None
+    alarm_exit_since: int | None
+    watch_exit_since: int | None
+    last_eval_ts: int | None
 
 
 @dataclass
@@ -154,7 +181,54 @@ class Store:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
         conn.commit()
+        self._migrate_score_table(conn)
         self._conn = conn
+
+    @staticmethod
+    def _migrate_score_table(conn: sqlite3.Connection) -> None:
+        """Rebuilds `score` for a DB predating boot_id/receipt_ts/eligible.
+
+        SQLite can't ALTER a UNIQUE constraint in place, so this renames the old
+        table, creates the new shape, copies every row across (boot_id/receipt_ts/
+        eligible come back NULL for pre-existing rows, preserving each row's `id`),
+        and drops the old table. A no-op on a fresh DB, which SCHEMA already created
+        in the new shape; runs at most once on an upgraded DB.
+
+        NULL boot_id rows never dedup against each other on seq (SQLite NULL != NULL)
+        — the same behavior a *new* insert_score() call gets for old-firmware payloads
+        with no boot_id, so nothing elsewhere needs to special-case migrated rows.
+        """
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(score)")}
+        if "boot_id" in cols:
+            return
+        conn.executescript(
+            """
+            BEGIN;
+            ALTER TABLE score RENAME TO score_old;
+            CREATE TABLE score (
+                id INTEGER PRIMARY KEY,
+                node TEXT NOT NULL, ts INTEGER NOT NULL, seq INTEGER NOT NULL,
+                boot_id TEXT, receipt_ts INTEGER,
+                err_mean REAL NOT NULL, err_p95 REAL NOT NULL, err_max REAL NOT NULL,
+                rms_dbfs REAL NOT NULL,
+                z REAL, z_corrected REAL, z_ewma REAL, cusum REAL, state TEXT,
+                eligible INTEGER,
+                model TEXT, cfg TEXT, fw TEXT,
+                quarantined INTEGER NOT NULL DEFAULT 0, quarantine_reason TEXT, raw TEXT,
+                UNIQUE(node, boot_id, seq)
+            );
+            INSERT INTO score (id, node, ts, seq, boot_id, receipt_ts, err_mean, err_p95,
+                                err_max, rms_dbfs, z, z_corrected, z_ewma, cusum, state,
+                                eligible, model, cfg, fw, quarantined, quarantine_reason, raw)
+              SELECT id, node, ts, seq, NULL, NULL, err_mean, err_p95, err_max, rms_dbfs,
+                     z, z_corrected, z_ewma, cusum, state, NULL, model, cfg, fw,
+                     quarantined, quarantine_reason, raw
+              FROM score_old;
+            DROP TABLE score_old;
+            CREATE INDEX IF NOT EXISTS idx_score_node_ts ON score(node, ts);
+            COMMIT;
+            """
+        )
 
     def close(self) -> None:
         if self._conn is not None:
@@ -169,20 +243,26 @@ class Store:
 
     # ---- score ----------------------------------------------------------
 
-    def insert_score(self, *, node: str, ts: int, seq: int, err_mean: float, err_p95: float,
+    def insert_score(self, *, node: str, ts: int, seq: int, boot_id: str | None,
+                      receipt_ts: int, err_mean: float, err_p95: float,
                       err_max: float, rms_dbfs: float, model: str, cfg: str, fw: str,
                       raw: str, quarantined: bool = False,
                       quarantine_reason: str | None = None) -> int | None:
-        """Returns the new row id, or None if (node, seq) was already stored (dedup)."""
+        """Returns the new row id, or None if (node, boot_id, seq) was already stored
+        (dedup). A None boot_id (old firmware) never dedups against another None boot_id
+        row — SQLite's NULL != NULL — so old firmware reusing seq after a restart is
+        stored as a new row rather than rejected; see comprehensive-plan.md's successor,
+        docs/pi-setup.md, on this known limitation.
+        """
         with self._lock:
             try:
                 cur = self.conn.execute(
                     """INSERT INTO score
-                       (node, ts, seq, err_mean, err_p95, err_max, rms_dbfs, model, cfg, fw,
-                        quarantined, quarantine_reason, raw)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (node, ts, seq, err_mean, err_p95, err_max, rms_dbfs, model, cfg, fw,
-                     int(quarantined), quarantine_reason, raw),
+                       (node, ts, seq, boot_id, receipt_ts, err_mean, err_p95, err_max,
+                        rms_dbfs, model, cfg, fw, quarantined, quarantine_reason, raw)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (node, ts, seq, boot_id, receipt_ts, err_mean, err_p95, err_max,
+                     rms_dbfs, model, cfg, fw, int(quarantined), quarantine_reason, raw),
                 )
                 self.conn.commit()
                 return cur.lastrowid
@@ -190,14 +270,37 @@ class Store:
                 return None
 
     def update_score_detector_outputs(self, score_id: int, *, z: float, z_corrected: float,
-                                       z_ewma: float, cusum: float, state: str) -> None:
+                                       z_ewma: float, cusum: float, state: str,
+                                       eligible: bool) -> None:
         with self._lock:
             self.conn.execute(
-                """UPDATE score SET z=?, z_corrected=?, z_ewma=?, cusum=?, state=?
-                   WHERE id=?""",
-                (z, z_corrected, z_ewma, cusum, state, score_id),
+                """UPDATE score SET z=?, z_corrected=?, z_ewma=?, cusum=?, state=?,
+                   eligible=? WHERE id=?""",
+                (z, z_corrected, z_ewma, cusum, state, int(eligible), score_id),
             )
             self.conn.commit()
+
+    def latest_eligible_scores(self, *, as_of_ts: int, max_age_s: int) -> dict[str, float]:
+        """Latest z_ewma per node, for the shared-machine consensus (machine.py).
+
+        Filtered to fresh by both board time and hub receipt time, eligible (not
+        machine-off-suppressed) and non-quarantined. A still-bootstrapping node
+        (z_ewma IS NULL) is excluded automatically, which also covers the "calibrated"
+        eligibility requirement with no extra flag.
+        """
+        cutoff = as_of_ts - max_age_s
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT node, z_ewma, ts FROM score
+                   WHERE z_ewma IS NOT NULL AND quarantined = 0 AND eligible = 1
+                     AND ts >= ? AND receipt_ts >= ?
+                   ORDER BY ts DESC""",
+                (cutoff, cutoff),
+            ).fetchall()
+        latest: dict[str, float] = {}
+        for row in rows:
+            latest.setdefault(row["node"], row["z_ewma"])
+        return latest
 
     def latest_scores_by_node(self, *, as_of_ts: int, max_age_s: int) -> dict[str, float]:
         """Most recent z_corrected (pre-common-mode 'z') per node within a freshness window.
@@ -306,6 +409,48 @@ class Store:
         with self._lock:
             nodes = [r["node"] for r in self.conn.execute("SELECT node FROM detector_state")]
         return [s for n in nodes if (s := self.get_detector_state(n)) is not None]
+
+    # ---- machine_state (shared-machine consensus, machine.py) ---------------
+
+    def get_machine_state(self) -> MachineState:
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM machine_state WHERE id = 1").fetchone()
+        if row is None:
+            return MachineState(
+                state="INSUFFICIENT_DATA", state_entered=None, last_known_state=None,
+                last_known_ts=None, alarm_enter_since=None, alarm_exit_since=None,
+                watch_exit_since=None, last_eval_ts=None,
+            )
+        return MachineState(
+            state=row["state"], state_entered=row["state_entered"],
+            last_known_state=row["last_known_state"], last_known_ts=row["last_known_ts"],
+            alarm_enter_since=row["alarm_enter_since"], alarm_exit_since=row["alarm_exit_since"],
+            watch_exit_since=row["watch_exit_since"], last_eval_ts=row["last_eval_ts"],
+        )
+
+    def save_machine_state(self, state: MachineState) -> None:
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO machine_state
+                     (id, state, state_entered, last_known_state, last_known_ts,
+                      alarm_enter_since, alarm_exit_since, watch_exit_since, last_eval_ts)
+                   VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     state=excluded.state,
+                     state_entered=excluded.state_entered,
+                     last_known_state=excluded.last_known_state,
+                     last_known_ts=excluded.last_known_ts,
+                     alarm_enter_since=excluded.alarm_enter_since,
+                     alarm_exit_since=excluded.alarm_exit_since,
+                     watch_exit_since=excluded.watch_exit_since,
+                     last_eval_ts=excluded.last_eval_ts""",
+                (
+                    state.state, state.state_entered, state.last_known_state,
+                    state.last_known_ts, state.alarm_enter_since, state.alarm_exit_since,
+                    state.watch_exit_since, state.last_eval_ts,
+                ),
+            )
+            self.conn.commit()
 
     # ---- alert --------------------------------------------------------------
 

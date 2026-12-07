@@ -12,16 +12,17 @@ def feed(detector: Detector, node: str, err_mean: float, ts: int, seq: int):
     table rather than from Detector's in-memory state.
     """
     detector.store.insert_score(
-        node=node, ts=ts, seq=seq, err_mean=err_mean, err_p95=err_mean, err_max=err_mean,
-        rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+        node=node, ts=ts, seq=seq, boot_id=None, receipt_ts=ts, err_mean=err_mean,
+        err_p95=err_mean, err_max=err_mean, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0",
+        raw="{}",
     )
-    result = detector.process_score(node=node, err_mean=err_mean, ts=ts)
+    result = detector.process_score(node=node, err_mean=err_mean, rms_dbfs=-40.0, ts=ts)
     detector.store.update_score_detector_outputs(
         detector.store.conn.execute(
             "SELECT id FROM score WHERE node=? AND seq=?", (node, seq)
         ).fetchone()["id"],
         z=result.z, z_corrected=result.z_corrected, z_ewma=result.ewma, cusum=result.cusum,
-        state=result.state,
+        state=result.state, eligible=result.eligible,
     )
     return result
 
@@ -31,7 +32,8 @@ def seed_baseline(detector: Detector, node: str, *, n: int = 200, mean: float = 
     rng = random.Random(42)
     for i in range(n):
         detector.store.insert_score(
-            node=node, ts=start_ts + i, seq=i, err_mean=mean + rng.uniform(-spread, spread),
+            node=node, ts=start_ts + i, seq=i, boot_id=None, receipt_ts=start_ts + i,
+            err_mean=mean + rng.uniform(-spread, spread),
             err_p95=mean, err_max=mean, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
         )
     detector.recalibrate_baseline(node, now_ts=start_ts + n + 1)
@@ -115,7 +117,7 @@ def test_alarm_recovers_to_watch_then_normal(store):
 
 def test_common_mode_rejection_suppresses_simultaneous_room_wide_spike(store):
     nodes = [f"es-0{i}" for i in range(1, 6)]
-    cfg = DetectorConfig(min_nodes_for_common_mode=3, ewma_alpha=0.5)
+    cfg = DetectorConfig(min_nodes_for_common_mode=3, common_mode_rejection=True, ewma_alpha=0.5)
     detector = Detector(store, cfg, nodes)
     for n in nodes:
         seed_baseline(detector, n, n=300, mean=1.0, spread=0.02, start_ts=0)
@@ -134,7 +136,7 @@ def test_common_mode_rejection_suppresses_simultaneous_room_wide_spike(store):
 
 def test_lone_node_spike_still_alarms_with_common_mode_enabled(store):
     nodes = [f"es-0{i}" for i in range(1, 6)]
-    cfg = DetectorConfig(min_nodes_for_common_mode=3, ewma_alpha=0.5)
+    cfg = DetectorConfig(min_nodes_for_common_mode=3, common_mode_rejection=True, ewma_alpha=0.5)
     detector = Detector(store, cfg, nodes)
     for n in nodes:
         seed_baseline(detector, n, n=300, mean=1.0, spread=0.02, start_ts=0)

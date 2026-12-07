@@ -32,3 +32,20 @@ def test_score_payload_rejects_missing_required_field():
 def test_status_payload_rejects_invalid_status_literal():
     with pytest.raises(ValidationError):
         StatusPayload.model_validate({"node": "es-01", "t": 1, "status": "sleeping"})
+
+
+def test_score_payload_boot_id_defaults_to_none_for_old_firmware():
+    payload = ScorePayload.model_validate({
+        "node": "es-01", "t": 1, "seq": 1, "err_mean": 0.1, "err_p95": 0.1,
+        "err_max": 0.1, "rms_dbfs": -40.0, "model": "m", "cfg": "c", "fw": "1.0",
+    })
+    assert payload.boot_id is None
+
+
+def test_score_payload_accepts_boot_id():
+    payload = ScorePayload.model_validate({
+        "node": "es-01", "t": 1, "seq": 1, "boot_id": "b-123", "err_mean": 0.1,
+        "err_p95": 0.1, "err_max": 0.1, "rms_dbfs": -40.0, "model": "m", "cfg": "c",
+        "fw": "1.0",
+    })
+    assert payload.boot_id == "b-123"

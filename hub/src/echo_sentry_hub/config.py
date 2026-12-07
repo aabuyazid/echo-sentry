@@ -49,6 +49,9 @@ class DetectorConfig(BaseModel):
 
     # Stage 3 — cross-node common-mode rejection
     min_nodes_for_common_mode: int = 3
+    # Off by default: this deployment's five mics monitor one shared machine, not five
+    # independent ones, so subtracting the cross-node median would cancel the real signal.
+    common_mode_rejection: bool = False
 
     # Stage 4 — EWMA smoothing
     ewma_alpha: float = 0.02
@@ -80,6 +83,27 @@ class AlertingConfig(BaseModel):
     degradation_digest_only: bool = True  # CUSUM condition never pages, only digests
 
 
+class MachineConfig(BaseModel):
+    """Shared-machine consensus — docs/pi-setup.md "Shared-machine decision rules".
+
+    Combines eligible per-node signals into one @machine decision. Proof-of-concept
+    values from the docs' worked example; meant to be tuned with real recordings via
+    env vars, not hand-edited here.
+    """
+
+    quorum: int = 3  # minimum fresh + eligible nodes required for any assessment
+    freshness_s: int = 20  # a score older than this (by board ts or receipt_ts) can't vote
+
+    watch_enter: float = 3.0  # one eligible node >= this -> WATCH
+    alarm_enter: float = 6.0
+    alarm_enter_n: int = 3  # this many eligible nodes >= alarm_enter, sustained...
+    alarm_sustain_s: int = 30  # ...for this long -> ALARM
+    alarm_exit: float = 4.0
+    alarm_exit_sustain_s: int = 30  # fewer than alarm_enter_n nodes >= alarm_exit -> WATCH
+    watch_exit: float = 2.5
+    watch_exit_sustain_s: int = 30  # all eligible nodes below this this long -> NORMAL
+
+
 class TeamsSinkConfig(BaseModel):
     workflow_url: str | None = None  # Power Automate Workflow HTTP-trigger URL
 
@@ -102,7 +126,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    node_ids: list[str] = Field(default_factory=lambda: [f"es-0{i}" for i in range(1, 6)])
+    node_ids: list[str] = Field(default_factory=lambda: [f"esp-{i}" for i in range(5)])
 
     db_path: Path = Path("/var/lib/echo-sentry/hub.db")
     log_level: str = "INFO"
@@ -118,6 +142,7 @@ class Settings(BaseSettings):
     mqtt: MqttConfig = Field(default_factory=MqttConfig)
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
     alerting: AlertingConfig = Field(default_factory=AlertingConfig)
+    machine: MachineConfig = Field(default_factory=MachineConfig)
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
     teams: TeamsSinkConfig = Field(default_factory=TeamsSinkConfig)
     powerbi: PowerBiSinkConfig = Field(default_factory=PowerBiSinkConfig)

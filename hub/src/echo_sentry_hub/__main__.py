@@ -1,5 +1,6 @@
-"""Entrypoint — wires ingest -> detector -> alerting -> outbox -> forwarder -> sinks,
-plus the evidence HTTP intake, per comprehensive-plan.md §2.4.
+"""Entrypoint — wires ingest -> detector -> machine consensus -> alerting -> outbox ->
+forwarder -> sinks, per comprehensive-plan.md §2.4. This deployment is score-only: the
+evidence HTTP intake (evidence.py) isn't started here — see docs/repository-comparison.md.
 """
 
 from __future__ import annotations
@@ -11,14 +12,13 @@ import signal
 import time
 
 import structlog
-from aiohttp import web
 
 from echo_sentry_hub.alerting import AlertEvent, AlertManager
 from echo_sentry_hub.config import Settings
 from echo_sentry_hub.detector import Detector
-from echo_sentry_hub.evidence import build_app
 from echo_sentry_hub.forwarder import Forwarder
 from echo_sentry_hub.ingest import MqttIngest
+from echo_sentry_hub.machine import MachineConsensus
 from echo_sentry_hub.models import ScorePayload
 from echo_sentry_hub.sinks.base import Sink
 from echo_sentry_hub.sinks.console import ConsoleSink
@@ -54,6 +54,7 @@ class Hub:
         self.store = Store(settings.db_path)
         self.detector = Detector(self.store, settings.detector, settings.node_ids)
         self.alerting = AlertManager(self.store, settings.alerting)
+        self.machine = MachineConsensus(self.store, settings.machine)
         self.ingest = MqttIngest(settings.mqtt, settings.node_ids)
 
         self.sinks: dict[str, Sink] = {}
@@ -71,19 +72,6 @@ class Hub:
         self.store.connect()
         await self.ingest.start()
 
-        app = build_app(self.store, self.settings.evidence)
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(
-            runner, self.settings.evidence.listen_host, self.settings.evidence.listen_port
-        )
-        await site.start()
-        log.info(
-            "hub.evidence_listening",
-            host=self.settings.evidence.listen_host,
-            port=self.settings.evidence.listen_port,
-        )
-
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -94,6 +82,7 @@ class Hub:
         tasks = [
             asyncio.create_task(self._consume_loop(), name="consume"),
             asyncio.create_task(self._baseline_loop(), name="baseline"),
+            asyncio.create_task(self._machine_loop(), name="machine"),
             asyncio.create_task(self.forwarder.run(), name="forwarder"),
         ]
         try:
@@ -103,7 +92,6 @@ class Hub:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await runner.cleanup()
             await self.ingest.stop()
             self.store.close()
 
@@ -124,10 +112,12 @@ class Hub:
         expected = self.settings.expected_config_hash
         quarantined = expected is not None and payload.cfg != expected
         raw = payload.model_dump_json()
+        receipt_ts = int(time.time())
 
         score_id = await asyncio.to_thread(
             self.store.insert_score,
-            node=node, ts=payload.t, seq=payload.seq, err_mean=payload.err_mean,
+            node=node, ts=payload.t, seq=payload.seq, boot_id=payload.boot_id,
+            receipt_ts=receipt_ts, err_mean=payload.err_mean,
             err_p95=payload.err_p95, err_max=payload.err_max, rms_dbfs=payload.rms_dbfs,
             model=payload.model, cfg=payload.cfg, fw=payload.fw, raw=raw,
             quarantined=quarantined,
@@ -140,15 +130,18 @@ class Hub:
             return
 
         result = await asyncio.to_thread(
-            self.detector.process_score, node=node, err_mean=payload.err_mean, ts=payload.t
+            self.detector.process_score, node=node, err_mean=payload.err_mean,
+            rms_dbfs=payload.rms_dbfs, ts=payload.t,
         )
         await asyncio.to_thread(
             self.store.update_score_detector_outputs, score_id,
             z=result.z, z_corrected=result.z_corrected, z_ewma=result.ewma,
-            cusum=result.cusum, state=result.state,
+            cusum=result.cusum, state=result.state, eligible=result.eligible,
         )
 
-        events = await asyncio.to_thread(self.alerting.handle_result, result)
+        # Per-node ALARM no longer pages on its own — only the shared-machine
+        # consensus (machine.py, via _machine_loop) does. CUSUM digest tracking stays.
+        events = await asyncio.to_thread(self.alerting.handle_degradation_only, result)
         for event in events:
             await self._enqueue_notifications(event)
 
@@ -166,6 +159,21 @@ class Hub:
             await asyncio.to_thread(
                 self.store.enqueue_outbox, sink=sink_name, payload=body, created_ts=event.ts
             )
+
+    async def _machine_loop(self) -> None:
+        """Shared-machine consensus, independent of any single node's score cadence —
+        quorum/freshness must be reassessed even if a node stops publishing entirely.
+        """
+        while True:
+            now = int(time.time())
+            assessment = await asyncio.to_thread(self.machine.evaluate, now)
+            if assessment.result_for_alerting is not None:
+                events = await asyncio.to_thread(
+                    self.alerting.handle_result, assessment.result_for_alerting
+                )
+                for event in events:
+                    await self._enqueue_notifications(event)
+            await asyncio.sleep(1.0)
 
     async def _baseline_loop(self) -> None:
         """Recalibrates each node's baseline (comprehensive-plan.md §5, Stage 1).

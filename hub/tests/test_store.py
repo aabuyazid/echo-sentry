@@ -1,24 +1,130 @@
 from __future__ import annotations
 
 
-def test_insert_score_dedups_on_node_seq(store):
+def test_insert_score_dedups_on_node_boot_id_seq(store):
     id1 = store.insert_score(
-        node="es-01", ts=1000, seq=1, err_mean=0.1, err_p95=0.2, err_max=0.3,
-        rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+        node="es-01", ts=1000, seq=1, boot_id="b1", receipt_ts=1000, err_mean=0.1,
+        err_p95=0.2, err_max=0.3, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
     )
     id2 = store.insert_score(
-        node="es-01", ts=1005, seq=1, err_mean=0.9, err_p95=0.9, err_max=0.9,
-        rms_dbfs=-10.0, model="m", cfg="c", fw="1.0", raw="{}",
+        node="es-01", ts=1005, seq=1, boot_id="b1", receipt_ts=1005, err_mean=0.9,
+        err_p95=0.9, err_max=0.9, rms_dbfs=-10.0, model="m", cfg="c", fw="1.0", raw="{}",
     )
     assert id1 is not None
-    assert id2 is None  # duplicate (node, seq) — QoS1 redelivery is a no-op
+    assert id2 is None  # duplicate (node, boot_id, seq) — QoS1 redelivery is a no-op
+
+
+def test_insert_score_with_null_boot_id_does_not_dedup(store):
+    """Old firmware (no boot_id) can reuse seq after a restart — SQLite's NULL != NULL
+    means these never collide, a known, accepted limitation (docs/pi-setup.md).
+    """
+    id1 = store.insert_score(
+        node="es-01", ts=1000, seq=1, boot_id=None, receipt_ts=1000, err_mean=0.1,
+        err_p95=0.2, err_max=0.3, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+    )
+    id2 = store.insert_score(
+        node="es-01", ts=2000, seq=1, boot_id=None, receipt_ts=2000, err_mean=0.2,
+        err_p95=0.2, err_max=0.2, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+    )
+    assert id1 is not None
+    assert id2 is not None
+    assert id1 != id2
+
+
+def test_latest_eligible_scores_filters_stale_ineligible_and_quarantined(store):
+    def seed(node, ts, receipt_ts, eligible, quarantined, z_ewma):
+        sid = store.insert_score(
+            node=node, ts=ts, seq=1, boot_id="b1", receipt_ts=receipt_ts, err_mean=0.1,
+            err_p95=0.2, err_max=0.3, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+            quarantined=quarantined,
+        )
+        store.update_score_detector_outputs(
+            sid, z=z_ewma, z_corrected=z_ewma, z_ewma=z_ewma, cusum=0.0, state="NORMAL",
+            eligible=eligible,
+        )
+
+    seed("fresh", ts=100, receipt_ts=100, eligible=True, quarantined=False, z_ewma=5.0)
+    seed("stale", ts=50, receipt_ts=50, eligible=True, quarantined=False, z_ewma=5.0)
+    seed("ineligible", ts=100, receipt_ts=100, eligible=False, quarantined=False, z_ewma=5.0)
+    seed("quarantined", ts=100, receipt_ts=100, eligible=True, quarantined=True, z_ewma=5.0)
+
+    latest = store.latest_eligible_scores(as_of_ts=100, max_age_s=20)
+    assert latest == {"fresh": 5.0}
+
+
+def test_machine_state_roundtrip(store):
+    from echo_sentry_hub.store import MachineState
+
+    default = store.get_machine_state()
+    assert default.state == "INSUFFICIENT_DATA"
+    assert default.last_known_state is None
+
+    state = MachineState(
+        state="ALARM", state_entered=100, last_known_state="ALARM", last_known_ts=100,
+        alarm_enter_since=70, alarm_exit_since=None, watch_exit_since=None, last_eval_ts=100,
+    )
+    store.save_machine_state(state)
+    loaded = store.get_machine_state()
+    assert loaded.state == "ALARM"
+    assert loaded.last_known_state == "ALARM"
+    assert loaded.alarm_enter_since == 70
+    assert loaded.last_eval_ts == 100
+
+
+def test_score_table_migration_preserves_rows_and_ids(tmp_path):
+    import sqlite3
+
+    from echo_sentry_hub.store import Store
+
+    db_path = tmp_path / "old.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE score (
+            id INTEGER PRIMARY KEY, node TEXT NOT NULL, ts INTEGER NOT NULL,
+            seq INTEGER NOT NULL, err_mean REAL NOT NULL, err_p95 REAL NOT NULL,
+            err_max REAL NOT NULL, rms_dbfs REAL NOT NULL, z REAL, z_corrected REAL,
+            z_ewma REAL, cusum REAL, state TEXT, model TEXT, cfg TEXT, fw TEXT,
+            quarantined INTEGER NOT NULL DEFAULT 0, quarantine_reason TEXT, raw TEXT,
+            UNIQUE(node, seq)
+        );
+        INSERT INTO score (id, node, ts, seq, err_mean, err_p95, err_max, rms_dbfs,
+                            model, cfg, fw, raw)
+          VALUES (42, 'es-01', 1000, 7, 0.1, 0.2, 0.3, -40.0, 'm', 'c', '1.0', '{}');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(db_path)
+    store.connect()
+    try:
+        cols = {row["name"] for row in store.conn.execute("PRAGMA table_info(score)")}
+        assert {"boot_id", "receipt_ts", "eligible"} <= cols
+
+        row = store.conn.execute("SELECT * FROM score WHERE id = 42").fetchone()
+        assert row is not None
+        assert row["node"] == "es-01"
+        assert row["seq"] == 7
+        assert row["boot_id"] is None
+
+        # New schema's unique key is (node, boot_id, seq) — a boot_id-bearing insert
+        # with the same seq doesn't collide with the migrated NULL-boot_id row.
+        new_id = store.insert_score(
+            node="es-01", ts=2000, seq=7, boot_id="b1", receipt_ts=2000, err_mean=0.5,
+            err_p95=0.5, err_max=0.5, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+        )
+        assert new_id is not None
+    finally:
+        store.close()
 
 
 def test_baseline_sample_excludes_open_alert_window(store):
     for i in range(5):
         store.insert_score(
-            node="es-01", ts=1000 + i, seq=i, err_mean=0.1, err_p95=0.2, err_max=0.3,
-            rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+            node="es-01", ts=1000 + i, seq=i, boot_id="b1", receipt_ts=1000 + i,
+            err_mean=0.1, err_p95=0.2, err_max=0.3, rms_dbfs=-40.0, model="m", cfg="c",
+            fw="1.0", raw="{}",
         )
     store.open_alert(node="es-01", condition="anomaly", severity="alarm", opened_ts=1002,
                       peak_z=7.0)

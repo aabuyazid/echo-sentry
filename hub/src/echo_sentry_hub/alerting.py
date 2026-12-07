@@ -48,6 +48,17 @@ class AlertManager:
         events += self._handle_degradation(result)
         return events
 
+    def handle_degradation_only(self, result: DetectorResult) -> list[AlertEvent]:
+        """Per-node CUSUM digest tracking only — for a shared-machine deployment where
+        machine.py's "@machine" consensus is the only thing that pages. The per-node
+        "anomaly" condition no longer runs at all from this path; degradation_trend was
+        already digest-only (_DIGEST_ONLY_CONDITIONS in __main__.py), so calling it here
+        unchanged carries no paging risk.
+        """
+        if result.bootstrapping:
+            return []
+        return self._handle_degradation(result)
+
     # ---- primary condition: hysteresis ALARM -----------------------------------
 
     def _handle_anomaly(self, result: DetectorResult) -> list[AlertEvent]:

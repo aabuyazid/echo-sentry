@@ -23,6 +23,8 @@ class ScorePayload(BaseModel):
     node: str
     t: int  # unix seconds, SNTP-synced on-device
     seq: int  # monotonic per-node counter; gaps reveal drops timestamps would hide
+    boot_id: str | None = None  # distinguishes boots so seq can dedup across a restart;
+    # None on older firmware, which stays readable but can reuse seq after a restart
     err_mean: float
     err_p95: float
     err_max: float
@@ -47,6 +49,7 @@ class HealthPayload(BaseModel):
     v: int = 1
     node: str
     t: int
+    boot_id: str | None = None
     heap_free_bytes: int
     heap_min_free_bytes: int
     rssi_dbm: int
