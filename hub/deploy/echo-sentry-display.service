@@ -1,0 +1,15 @@
+[Unit]
+Description=EchoSentry touchscreen display
+After=graphical-session.target echo-sentry-hub.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO__
+EnvironmentFile=/etc/echo-sentry/hub.env
+ExecStart=__REPO__/hub/.venv/bin/echo-sentry-display
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

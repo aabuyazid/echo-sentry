@@ -19,7 +19,7 @@ from echo_sentry_hub.detector import Detector
 from echo_sentry_hub.forwarder import Forwarder
 from echo_sentry_hub.ingest import MqttIngest
 from echo_sentry_hub.machine import MachineConsensus
-from echo_sentry_hub.models import ScorePayload
+from echo_sentry_hub.models import HealthPayload, ScorePayload, StatusPayload
 from echo_sentry_hub.sinks.base import Sink
 from echo_sentry_hub.sinks.console import ConsoleSink
 from echo_sentry_hub.sinks.powerbi import PowerBiSink
@@ -104,9 +104,30 @@ class Hub:
             if message.kind == "score":
                 assert isinstance(message.payload, ScorePayload)
                 await self._handle_score(message.node, message.payload)
-            # health/status/evidence-announce messages are validated on receipt (see
-            # ingest.py) but don't yet drive detector state; dead-man detection today
-            # relies on MQTT's last-will "offline" status plus gaps in `seq`.
+            elif message.kind == "health":
+                assert isinstance(message.payload, HealthPayload)
+                await self._handle_health(message.node, message.payload)
+            elif message.kind == "status":
+                assert isinstance(message.payload, StatusPayload)
+                await self._handle_status(message.node, message.payload)
+            # evidence-announce messages are validated on receipt (see ingest.py) but
+            # don't yet drive detector state; dead-man detection today relies on MQTT's
+            # last-will "offline" status plus gaps in `seq`.
+
+    async def _handle_health(self, node: str, payload: HealthPayload) -> None:
+        await asyncio.to_thread(
+            self.store.save_health, node=node, t=payload.t, receipt_ts=int(time.time()),
+            boot_id=payload.boot_id, heap_free_bytes=payload.heap_free_bytes,
+            heap_min_free_bytes=payload.heap_min_free_bytes, rssi_dbm=payload.rssi_dbm,
+            uptime_s=payload.uptime_s, i2s_drops=payload.i2s_drops,
+            clock_skew_ms=payload.clock_skew_ms,
+        )
+
+    async def _handle_status(self, node: str, payload: StatusPayload) -> None:
+        await asyncio.to_thread(
+            self.store.save_status, node=node, status=payload.status,
+            status_ts=int(time.time()),
+        )
 
     async def _handle_score(self, node: str, payload: ScorePayload) -> None:
         expected = self.settings.expected_config_hash
@@ -166,6 +187,7 @@ class Hub:
         """
         while True:
             now = int(time.time())
+            await asyncio.to_thread(self.store.touch_heartbeat, now)
             assessment = await asyncio.to_thread(self.machine.evaluate, now)
             if assessment.result_for_alerting is not None:
                 events = await asyncio.to_thread(

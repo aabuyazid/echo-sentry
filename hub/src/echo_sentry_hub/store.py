@@ -111,6 +111,26 @@ CREATE TABLE IF NOT EXISTS machine_state (
     watch_exit_since INTEGER,
     last_eval_ts INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS node_health (
+    node TEXT PRIMARY KEY,
+    t INTEGER,
+    receipt_ts INTEGER,
+    boot_id TEXT,
+    heap_free_bytes INTEGER,
+    heap_min_free_bytes INTEGER,
+    rssi_dbm INTEGER,
+    uptime_s INTEGER,
+    i2s_drops INTEGER,
+    clock_skew_ms INTEGER,
+    status TEXT NOT NULL DEFAULT 'offline',
+    status_ts INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS hub_heartbeat (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ts INTEGER NOT NULL
+);
 """
 
 
@@ -155,6 +175,22 @@ class Alert:
     verdict: str | None
     verdict_by: str | None
     verdict_ts: int | None
+
+
+@dataclass
+class NodeHealth:
+    node: str
+    t: int | None
+    receipt_ts: int | None
+    boot_id: str | None
+    heap_free_bytes: int | None
+    heap_min_free_bytes: int | None
+    rssi_dbm: int | None
+    uptime_s: int | None
+    i2s_drops: int | None
+    clock_skew_ms: int | None
+    status: str
+    status_ts: int | None
 
 
 @dataclass
@@ -347,6 +383,14 @@ class Store:
                 (node, since_ts),
             ).fetchall()
 
+    def latest_score_row(self, node: str) -> sqlite3.Row | None:
+        """Full latest score row for a node, for display — distinct from the thin
+        latest_scores_by_node()/latest_eligible_scores() dicts the detector/machine use."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM score WHERE node = ? ORDER BY ts DESC LIMIT 1", (node,)
+            ).fetchone()
+
     # ---- detector_state ---------------------------------------------------
 
     def get_detector_state(self, node: str) -> DetectorState | None:
@@ -452,6 +496,84 @@ class Store:
             )
             self.conn.commit()
 
+    # ---- node_health / hub_heartbeat (display) -------------------------------
+
+    def save_health(self, *, node: str, t: int, receipt_ts: int, boot_id: str | None,
+                     heap_free_bytes: int | None, heap_min_free_bytes: int | None,
+                     rssi_dbm: int | None, uptime_s: int | None, i2s_drops: int | None,
+                     clock_skew_ms: int | None) -> None:
+        """Upserts health fields only, leaving any existing status/status_ts alone."""
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO node_health
+                     (node, t, receipt_ts, boot_id, heap_free_bytes, heap_min_free_bytes,
+                      rssi_dbm, uptime_s, i2s_drops, clock_skew_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(node) DO UPDATE SET
+                     t=excluded.t,
+                     receipt_ts=excluded.receipt_ts,
+                     boot_id=excluded.boot_id,
+                     heap_free_bytes=excluded.heap_free_bytes,
+                     heap_min_free_bytes=excluded.heap_min_free_bytes,
+                     rssi_dbm=excluded.rssi_dbm,
+                     uptime_s=excluded.uptime_s,
+                     i2s_drops=excluded.i2s_drops,
+                     clock_skew_ms=excluded.clock_skew_ms""",
+                (node, t, receipt_ts, boot_id, heap_free_bytes, heap_min_free_bytes,
+                 rssi_dbm, uptime_s, i2s_drops, clock_skew_ms),
+            )
+            self.conn.commit()
+
+    def save_status(self, *, node: str, status: str, status_ts: int) -> None:
+        """Upserts status only, creating a row with no health fields yet if needed."""
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO node_health (node, status, status_ts)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(node) DO UPDATE SET
+                     status=excluded.status,
+                     status_ts=excluded.status_ts""",
+                (node, status, status_ts),
+            )
+            self.conn.commit()
+
+    def get_health(self, node: str) -> NodeHealth | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM node_health WHERE node = ?", (node,)
+            ).fetchone()
+        return self._row_to_health(row) if row else None
+
+    def all_health(self) -> list[NodeHealth]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM node_health").fetchall()
+        return [self._row_to_health(r) for r in rows]
+
+    @staticmethod
+    def _row_to_health(row: sqlite3.Row) -> NodeHealth:
+        return NodeHealth(
+            node=row["node"], t=row["t"], receipt_ts=row["receipt_ts"],
+            boot_id=row["boot_id"], heap_free_bytes=row["heap_free_bytes"],
+            heap_min_free_bytes=row["heap_min_free_bytes"], rssi_dbm=row["rssi_dbm"],
+            uptime_s=row["uptime_s"], i2s_drops=row["i2s_drops"],
+            clock_skew_ms=row["clock_skew_ms"], status=row["status"],
+            status_ts=row["status_ts"],
+        )
+
+    def touch_heartbeat(self, ts: int) -> None:
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO hub_heartbeat (id, ts) VALUES (1, ?)
+                   ON CONFLICT(id) DO UPDATE SET ts=excluded.ts""",
+                (ts,),
+            )
+            self.conn.commit()
+
+    def get_heartbeat(self) -> int | None:
+        with self._lock:
+            row = self.conn.execute("SELECT ts FROM hub_heartbeat WHERE id = 1").fetchone()
+        return row["ts"] if row else None
+
     # ---- alert --------------------------------------------------------------
 
     def open_alert(self, *, node: str, condition: str, severity: str, opened_ts: int,
@@ -482,6 +604,22 @@ class Store:
                 (node, condition),
             ).fetchone()
         return self._row_to_alert(row) if row else None
+
+    def all_open_alerts(self) -> list[Alert]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM alert WHERE closed_ts IS NULL ORDER BY opened_ts DESC"
+            ).fetchall()
+        return [self._row_to_alert(r) for r in rows]
+
+    def alerts_since(self, *, node: str, since_ts: int, limit: int = 100) -> list[Alert]:
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT * FROM alert WHERE node = ? AND opened_ts >= ?
+                   ORDER BY opened_ts DESC LIMIT ?""",
+                (node, since_ts, limit),
+            ).fetchall()
+        return [self._row_to_alert(r) for r in rows]
 
     def bump_alert_peak(self, alert_id: int, z: float) -> None:
         with self._lock:

@@ -119,6 +119,19 @@ class EvidenceConfig(BaseModel):
     max_upload_bytes: int = 4 * 1024 * 1024  # ~30s of 16kHz/16-bit mono is under 1MB
 
 
+class DisplayConfig(BaseModel):
+    """Native Kivy touchscreen GUI (echo-sentry-display) — read-only against this
+    same Settings/db_path. No host/port: it's a native app, not a web server."""
+
+    fullscreen: bool = True
+    window_size: tuple[int, int] = (800, 480)  # used only when fullscreen=False (dev)
+    poll_interval_s: float = 1.0
+    history_window_default_s: int = 900  # 15 minutes
+    health_stale_s: int = 120
+    hub_heartbeat_stale_s: int = 5
+    freshness_s: int = 20  # a board's latest score older than this reads as not-reporting
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="ECHO_SENTRY_",
@@ -146,6 +159,7 @@ class Settings(BaseSettings):
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
     teams: TeamsSinkConfig = Field(default_factory=TeamsSinkConfig)
     powerbi: PowerBiSinkConfig = Field(default_factory=PowerBiSinkConfig)
+    display: DisplayConfig = Field(default_factory=DisplayConfig)
 
     @classmethod
     def settings_customise_sources(

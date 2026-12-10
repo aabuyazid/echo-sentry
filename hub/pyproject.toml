@@ -11,6 +11,7 @@ dependencies = [
     "pydantic-settings",
     "tenacity",
     "structlog",
+    "kivy~=2.3",
 ]
 
 [dependency-groups]
@@ -30,6 +31,7 @@ packages = ["src/echo_sentry_hub"]
 
 [project.scripts]
 echo-sentry-hub = "echo_sentry_hub.__main__:main"
+echo-sentry-display = "echo_sentry_hub.gui.__main__:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

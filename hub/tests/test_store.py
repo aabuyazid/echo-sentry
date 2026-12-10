@@ -158,3 +158,105 @@ def test_detector_state_persists_roundtrip(store):
     assert loaded.state == "WATCH"
     assert loaded.median_buf == [1.0, 2.0]
     assert loaded.hysteresis_buf == [0, 1]
+
+
+def test_save_health_upserts_by_node(store):
+    store.save_health(
+        node="es-01", t=100, receipt_ts=101, boot_id="b1", heap_free_bytes=50000,
+        heap_min_free_bytes=40000, rssi_dbm=-60, uptime_s=3600, i2s_drops=0,
+        clock_skew_ms=5,
+    )
+    store.save_health(
+        node="es-01", t=200, receipt_ts=201, boot_id="b1", heap_free_bytes=49000,
+        heap_min_free_bytes=39000, rssi_dbm=-62, uptime_s=3700, i2s_drops=1,
+        clock_skew_ms=6,
+    )
+    health = store.get_health("es-01")
+    assert health is not None
+    assert health.t == 200
+    assert health.heap_free_bytes == 49000
+    assert health.status == "offline"  # default, never set by save_health
+
+
+def test_save_status_preserves_existing_health_fields(store):
+    store.save_health(
+        node="es-01", t=100, receipt_ts=101, boot_id="b1", heap_free_bytes=50000,
+        heap_min_free_bytes=40000, rssi_dbm=-60, uptime_s=3600, i2s_drops=0,
+        clock_skew_ms=5,
+    )
+    store.save_status(node="es-01", status="online", status_ts=150)
+    health = store.get_health("es-01")
+    assert health is not None
+    assert health.status == "online"
+    assert health.status_ts == 150
+    assert health.heap_free_bytes == 50000  # untouched by save_status
+
+
+def test_save_status_works_with_no_prior_health_row(store):
+    store.save_status(node="es-02", status="online", status_ts=150)
+    health = store.get_health("es-02")
+    assert health is not None
+    assert health.status == "online"
+    assert health.heap_free_bytes is None
+
+
+def test_get_health_missing_node_returns_none(store):
+    assert store.get_health("nope") is None
+
+
+def test_all_health_returns_every_node(store):
+    store.save_status(node="es-01", status="online", status_ts=100)
+    store.save_status(node="es-02", status="offline", status_ts=100)
+    nodes = {h.node for h in store.all_health()}
+    assert nodes == {"es-01", "es-02"}
+
+
+def test_heartbeat_roundtrip(store):
+    assert store.get_heartbeat() is None
+    store.touch_heartbeat(1000)
+    assert store.get_heartbeat() == 1000
+    store.touch_heartbeat(2000)
+    assert store.get_heartbeat() == 2000
+
+
+def test_latest_score_row_returns_most_recent(store):
+    store.insert_score(
+        node="es-01", ts=100, seq=1, boot_id="b1", receipt_ts=100, err_mean=0.1,
+        err_p95=0.2, err_max=0.3, rms_dbfs=-40.0, model="m", cfg="c", fw="1.0", raw="{}",
+    )
+    store.insert_score(
+        node="es-01", ts=200, seq=2, boot_id="b1", receipt_ts=200, err_mean=0.9,
+        err_p95=0.9, err_max=0.9, rms_dbfs=-10.0, model="m", cfg="c", fw="1.0", raw="{}",
+    )
+    row = store.latest_score_row("es-01")
+    assert row is not None
+    assert row["ts"] == 200
+    assert row["err_mean"] == 0.9
+
+
+def test_latest_score_row_missing_node_returns_none(store):
+    assert store.latest_score_row("nope") is None
+
+
+def test_all_open_alerts_excludes_closed(store):
+    open_id = store.open_alert(
+        node="es-01", condition="alarm", severity="high", opened_ts=100, peak_z=7.0
+    )
+    closed_id = store.open_alert(
+        node="es-02", condition="alarm", severity="high", opened_ts=100, peak_z=7.0
+    )
+    store.close_alert(closed_id, closed_ts=200)
+
+    open_alerts = store.all_open_alerts()
+    assert [a.id for a in open_alerts] == [open_id]
+
+
+def test_alerts_since_filters_by_node_and_time(store):
+    store.open_alert(node="es-01", condition="alarm", severity="high", opened_ts=50, peak_z=7.0)
+    recent_id = store.open_alert(
+        node="es-01", condition="alarm", severity="high", opened_ts=150, peak_z=7.0
+    )
+    store.open_alert(node="es-02", condition="alarm", severity="high", opened_ts=150, peak_z=7.0)
+
+    alerts = store.alerts_since(node="es-01", since_ts=100)
+    assert [a.id for a in alerts] == [recent_id]

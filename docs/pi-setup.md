@@ -2,10 +2,12 @@
 
 ## Touchscreen proof of concept
 
-The NiceGUI display monitors **one shared machine with five ESP32 microphones**.
-It runs locally at `http://127.0.0.1:8080`, with an 800×480 landscape layout and
-larger touch targets. Assets are served locally; runtime internet is unnecessary.
-The interface is read-only and uses real telemetry, without a demo mode.
+The Kivy display (`echo-sentry-display`) monitors **one shared machine with five
+ESP32 microphones**. It is a native app — not a web server or browser kiosk —
+rendered fullscreen at 800×480 landscape with larger touch targets. It reads the
+same SQLite file as the hub directly (its own `Store` instance, read-only); runtime
+internet is unnecessary. The interface is read-only and uses real telemetry, without
+a demo mode.
 
 Use the five real board IDs in `hub/deploy/hub.env.example`. The hub normalizes
 each board against its own baseline, applies its existing median filter and EWMA,
@@ -63,25 +65,31 @@ uv run --project hub --locked echo-sentry-display
 Use the same environment/config file and DB path as the hub. Tap a board for local
 decision history, raw reconstruction error/threshold, normalized evidence, audio
 level, health, identity and machine alert history. Health older than two minutes or
-from a different boot is labeled stale. Time windows use the Pi/browser local time;
+from a different boot is labeled stale. Time windows use the Pi's local time;
 the arrow buttons move by one selected window and LIVE returns to the present.
 
 For unattended startup on Raspberry Pi OS Desktop:
 
-1. Render `hub/deploy/echo-sentry-display.service` with the same `__USER__` and
-   absolute `__REPO__` substitutions as the hub service; install it under
-   `/etc/systemd/system/`, verify it, and enable it.
-2. Install Chromium and curl if absent. Enable desktop auto-login for the dedicated
-   display user. Set the display to landscape in the Pi's screen settings.
-3. Run `chmod +x hub/deploy/start-kiosk.sh`. Render the absolute `__REPO__` path in
-   `hub/deploy/echo-sentry-kiosk.desktop` and copy it into
-   `~/.config/autostart/echo-sentry-kiosk.desktop`. The script waits for the local
-   application before opening Chromium in kiosk mode. Disable desktop screen
-   blanking in Pi settings for an always-visible monitor.
+1. Render `hub/deploy/echo-sentry-display.service` with the same absolute `__REPO__`
+   substitution as the hub service. Install it as a **user** unit (it needs a
+   graphical session, unlike the headless hub service):
+   `~/.config/systemd/user/echo-sentry-display.service`, then
+   `systemctl --user daemon-reload` and `systemctl --user enable echo-sentry-display`.
+   It reads the same `/etc/echo-sentry/hub.env` as the hub service.
+2. Copy `hub/deploy/echo-sentry-display.desktop` into
+   `~/.config/autostart/echo-sentry-display.desktop`. It just runs
+   `systemctl --user start echo-sentry-display.service` on graphical login — there is
+   no browser/URL involved, so no kiosk script or waiting step is needed.
+3. Enable desktop auto-login for the dedicated display user. Set the display to
+   landscape in the Pi's screen settings and disable desktop screen blanking for an
+   always-visible monitor. Raspberry Pi OS Bookworm and later default to Wayland
+   (`labwc`); confirm which display server the target image actually runs before
+   relying on X11-specific screen-blanking commands, since the exact command differs.
 
-The kiosk URL assumes port 8080; update the script too if changing the display port.
-The web server binds loopback by default. No login is needed on the local kiosk.
-Firmware flashing and installation onto the physical Pi remain deployment steps.
+No web server, no port, and no browser are involved — `ECHO_SENTRY_DISPLAY__*`
+settings (see `hub/deploy/hub.env.example`) control fullscreen mode and polling
+cadence instead. Firmware flashing and installation onto the physical Pi remain
+deployment steps.
 
 The hub runs on 64-bit Raspberry Pi OS with Python 3.13, `uv`, and Mosquitto.
 It receives MQTT scores and metadata, not audio. It does not expose the old
