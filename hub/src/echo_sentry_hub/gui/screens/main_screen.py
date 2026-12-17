@@ -8,6 +8,7 @@ from kivy.uix.screenmanager import Screen
 
 from echo_sentry_hub.gui import data_access
 from echo_sentry_hub.gui.widgets.board_tile import BoardTile
+from echo_sentry_hub.gui.widgets.ripple_logo import RippleLogo
 from echo_sentry_hub.gui.widgets.status_badge import StatusBadge
 
 
@@ -18,6 +19,7 @@ class MainScreen(Screen):
         self.settings = settings
 
         root = BoxLayout(orientation="vertical")
+        root.add_widget(RippleLogo())
         self.badge = StatusBadge(size_hint_y=None, height="120dp")
         root.add_widget(self.badge)
 
